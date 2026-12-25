@@ -2,22 +2,60 @@ name: CD
 
 on:
   release:
-    types:
-      - published
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "补发尚未同步到 Halo 的最新正式版标签，例如 v1.0.1"
+        required: true
+        type: string
 
 jobs:
   cd:
-    uses: halo-sigs/reusable-workflows/.github/workflows/plugin-cd.yaml@v5
+    if: github.event_name == 'release'
+    uses: halo-sigs/reusable-workflows/.github/workflows/plugin-cd.yaml@045a5dd72c61775ea923c0a3a58576f680143430 # v5
     secrets:
-      # https://github.com/halo-sigs/reusable-workflows#githubworkflowsplugin-cdyaml
       halo-pat: ${{ secrets.HALO_RUN_PAT }}
     permissions:
       contents: write
     with:
       ui-path: "ui"
-      pnpm-version: 10
-      node-version: 24
-      java-version: 21
-      # Remove skip-appstore-release and set app-id if you want to release to the App Store
-      skip-appstore-release: true
-      # app-id: app-xyz
+      pnpm-version: "10"
+      node-version: "24"
+      java-version: "21"
+      app-id: &tinytraffic-app app-ltlz2n2c
+      skip-appstore-release: ${{ github.event.release.prerelease }}
+
+  # Recover an existing GitHub release without rebuilding or replacing its JAR.
+  sync-existing:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify and download the latest stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected a stable vX.Y.Z tag'; exit 1; }
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest")
+          jq -e --arg tag "$TAG" '.tag_name == $tag and .draft == false and .prerelease == false' <<< "$release" >/dev/null
+          file="plugin-tinytraffic-${TAG#v}.jar"
+          digest=$(jq -er --arg file "$file" '.assets[] | select(.name == $file and .state == "uploaded") | .digest' <<< "$release")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$file" --dir assets
+          printf '%s  %s\n' "${digest#sha256:}" "assets/$file" | sha256sum --check -
+          echo "id=$(jq -er .id <<< "$release")" >> "$GITHUB_OUTPUT"
+      - name: Publish the verified JAR and release notes to Halo
+        uses: halo-sigs/reusable-workflows/app-store-release-action@045a5dd72c61775ea923c0a3a58576f680143430 # v5
+        with:
+          github-token: ${{ github.token }}
+          app-id: *tinytraffic-app
+          release-id: ${{ steps.release.outputs.id }}
+          assets-dir: assets
+          halo-pat: ${{ secrets.HALO_RUN_PAT }}
