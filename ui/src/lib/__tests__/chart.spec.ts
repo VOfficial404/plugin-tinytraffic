@@ -16,6 +16,19 @@ describe('niceTicks', () => {
     expect(niceTicks(0.3)).toEqual([0, 0.1, 0.2, 0.3])
   })
 
+  it('keeps low counts integral without suppressing decimal scales', () => {
+    expect(niceTicks(1, 4, 1)).toEqual([0, 1])
+    expect(niceTicks(2, 4, 1)).toEqual([0, 1, 2])
+    expect(niceTicks(0.02, 4, 0.01)).toEqual([0, 0.01, 0.02])
+    expect(niceTicks(0.05, 4, 0.1)).toEqual([0, 0.1])
+  })
+
+  it('leaves gaps for missing buckets without moving neighboring points', () => {
+    const paths = linePaths([100, Number.NaN, 50], 100, plot)
+    expect(paths.line).toBe('M50,10M250,60')
+    expect(paths.area).not.toContain('NaN')
+  })
+
   it('still gives an axis when there is nothing to show', () => {
     expect(niceTicks(0)).toEqual([0, 1])
     expect(niceTicks(-5)).toEqual([0, 1])

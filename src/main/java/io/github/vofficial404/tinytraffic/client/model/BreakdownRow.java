@@ -9,11 +9,13 @@ import io.swagger.v3.oas.annotations.media.Schema;
 @Schema(name = "TinytrafficBreakdownRow")
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record BreakdownRow(
+        @RequiredField
         @Schema(requiredMode = REQUIRED, description = "Empty means none or unknown, e.g. direct traffic")
         String value,
 
-        @Schema(requiredMode = REQUIRED) long visitors,
+        @RequiredField @Schema(requiredMode = REQUIRED) long visitors,
 
+        @RequiredField
         @Schema(
                 requiredMode = REQUIRED,
                 description = "Visits for entry and exit pages, completions for events, pageviews otherwise")

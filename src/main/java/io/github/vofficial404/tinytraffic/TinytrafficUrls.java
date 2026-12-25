@@ -43,17 +43,22 @@ public final class TinytrafficUrls {
      * the site itself such as {@code /stats/js/script.js}, for sites that proxy tinytraffic under their own domain.
      */
     public static Optional<String> scriptReference(String raw) {
-        var value = StringUtils.trimToEmpty(raw);
-        if (value.isEmpty()) {
+        var value = StringUtils.strip(StringUtils.defaultString(raw), " ");
+        // Browsers can interpret a second slash or a backslash as the start of another origin.
+        if (value.isEmpty() || value.startsWith("//") || value.contains("\\")) {
             return Optional.empty();
         }
-        if (value.startsWith("/")) {
-            // "//host/path" is another origin, and browsers read a backslash as a slash.
-            return value.startsWith("//") || value.contains("\\") ? Optional.empty() : Optional.of(value);
-        }
         try {
-            var uri = new URI(value);
-            if (isHttp(uri) && StringUtils.isNotBlank(uri.getHost()) && uri.getRawUserInfo() == null) {
+            // Preserve quoted query values used by existing proxies. The rendered attributes are HTML escaped.
+            var uri = new URI(value.replace("\"", "%22"));
+            if (value.startsWith("/")) {
+                return Optional.of(value);
+            }
+            if (isHttp(uri)
+                    && StringUtils.isNotBlank(uri.getHost())
+                    && uri.getRawUserInfo() == null
+                    && uri.getPort() <= 65535
+                    && !uri.getRawAuthority().endsWith(":")) {
                 return Optional.of(value);
             }
         } catch (URISyntaxException e) {

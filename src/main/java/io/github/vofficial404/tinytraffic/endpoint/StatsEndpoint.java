@@ -188,7 +188,9 @@ public class StatsEndpoint implements CustomEndpoint {
     }
 
     private static <T> Mono<ServerResponse> respond(Mono<T> body) {
-        return body.onErrorMap(TinytrafficException.class, StatsEndpoint::toResponseStatus)
+        return body.switchIfEmpty(Mono.error(
+                        () -> new TinytrafficException(TinytrafficException.Kind.BAD_RESPONSE, "tinytraffic 返回了空响应。")))
+                .onErrorMap(TinytrafficException.class, StatsEndpoint::toResponseStatus)
                 .flatMap(value -> ServerResponse.ok()
                         .contentType(MediaType.APPLICATION_JSON)
                         .bodyValue(value));

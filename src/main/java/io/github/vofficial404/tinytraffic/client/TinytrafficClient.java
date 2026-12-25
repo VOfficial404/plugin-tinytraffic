@@ -7,13 +7,18 @@ import io.github.vofficial404.tinytraffic.client.model.Realtime;
 import io.github.vofficial404.tinytraffic.client.model.Site;
 import io.github.vofficial404.tinytraffic.client.model.TimeseriesResult;
 import io.netty.channel.ChannelOption;
+import io.netty.channel.ConnectTimeoutException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeoutException;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.reactive.ReactorClientHttpConnector;
@@ -38,10 +43,30 @@ public class TinytrafficClient {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration RESPONSE_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration TOTAL_TIMEOUT = Duration.ofSeconds(15);
-    private static final long MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_IN_FLIGHT = 64;
     private static final int MAX_UPSTREAM_MESSAGE_LENGTH = 200;
 
     private static final ParameterizedTypeReference<List<Site>> SITES = new ParameterizedTypeReference<>() {};
+
+    private record RequestKey(Connection connection, URI uri, ParameterizedTypeReference<?> type) {}
+
+    private final Map<RequestKey, PendingRead<?>> inFlight = new HashMap<>();
+
+    private final class PendingRead<T> {
+        final Mono<T> result;
+
+        PendingRead(RequestKey key, Mono<T> source) {
+            // share() cancels the upstream request only when its last reader leaves. A late terminal
+            // signal from this subscription cannot evict a newer read of the same URI.
+            Runnable evict = () -> {
+                synchronized (inFlight) {
+                    inFlight.remove(key, this);
+                }
+            };
+            result = source.doOnTerminate(evict).doOnCancel(evict).share();
+        }
+    }
 
     /** Refuses addresses that resolve to a private, local or special-use address. */
     private final WebClient guarded = webClient(HttpSecurityUtils.secureHttpClient());
@@ -68,6 +93,7 @@ public class TinytrafficClient {
     private static WebClient webClient(HttpClient httpClient) {
         return WebClient.builder()
                 .clientConnector(new ReactorClientHttpConnector(httpClient))
+                .codecs(codecs -> codecs.defaultCodecs().maxInMemorySize(MAX_RESPONSE_BYTES))
                 .filter(HttpSecurityUtils.maxResponseSizeFilter(MAX_RESPONSE_BYTES))
                 .build();
     }
@@ -75,9 +101,15 @@ public class TinytrafficClient {
     /** Finds the configured site among the sites the API key can see. */
     public Mono<Site> site(Connection connection) {
         return get(connection, "/api/v1/sites", null, SITES)
-                .flatMap(sites -> Mono.justOrEmpty(sites.stream()
-                        .filter(site -> site.matches(connection.site()))
-                        .findFirst()))
+                .flatMap(sites -> {
+                    if (sites.stream()
+                            .anyMatch(site -> site == null || site.id() <= 0 || StringUtils.isBlank(site.domain()))) {
+                        return Mono.<Site>error(new TinytrafficException(Kind.BAD_RESPONSE, "tinytraffic 返回的站点信息不完整。"));
+                    }
+                    return Mono.justOrEmpty(sites.stream()
+                            .filter(site -> site.matches(connection.site()))
+                            .findFirst());
+                })
                 .switchIfEmpty(Mono.error(() -> siteNotFound(connection)));
     }
 
@@ -134,15 +166,15 @@ public class TinytrafficClient {
                             .bodyValue(body)
                             .exchangeToMono(response -> response.statusCode().is2xxSuccessful()
                                     ? response.releaseBody()
-                                    : failure(response, connection));
+                                    : TinytrafficClient.<Void>failure(response, connection));
                 })
                 .timeout(TOTAL_TIMEOUT)
-                .onErrorMap(e -> !(e instanceof TinytrafficException), TinytrafficClient::unreachable);
+                .onErrorMap(TinytrafficClient::mapFailure);
     }
 
     private <T> Mono<T> get(Connection connection, String path, String query, ParameterizedTypeReference<T> type) {
         var uri = uri(connection, path, query);
-        return Mono.defer(() -> {
+        Mono<T> request = Mono.defer(() -> {
                     OutboundTargets.check(uri, connection.allowPrivateNetwork());
                     return webClient(connection)
                             .get()
@@ -151,14 +183,32 @@ public class TinytrafficClient {
                             .headers(headers -> headers.setBearerAuth(connection.apiKey()))
                             .exchangeToMono(response -> response.statusCode().is2xxSuccessful()
                                     ? response.bodyToMono(type)
-                                            .onErrorMap(e -> new TinytrafficException(
-                                                    Kind.BAD_RESPONSE,
-                                                    "无法解析 tinytraffic 返回的数据，请确认地址指向的是 tinytraffic。",
-                                                    e))
-                                    : failure(response, connection));
+                                            .switchIfEmpty(Mono.error(() ->
+                                                    new TinytrafficException(Kind.BAD_RESPONSE, "tinytraffic 返回了空响应。")))
+                                            .onErrorMap(TinytrafficClient::decodeFailure)
+                                    : TinytrafficClient.<T>failure(response, connection));
                 })
                 .timeout(TOTAL_TIMEOUT)
-                .onErrorMap(e -> !(e instanceof TinytrafficException), TinytrafficClient::unreachable);
+                .onErrorMap(TinytrafficClient::mapFailure);
+        var key = new RequestKey(connection, uri, type);
+        return Mono.defer(() -> share(key, request));
+    }
+
+    // The key includes the response type. Only hold the lock for map operations, never for subscription or I/O.
+    @SuppressWarnings("unchecked")
+    private <T> Mono<T> share(RequestKey key, Mono<T> request) {
+        synchronized (inFlight) {
+            var existing = inFlight.get(key);
+            if (existing != null) {
+                return (Mono<T>) existing.result;
+            }
+            if (inFlight.size() >= MAX_IN_FLIGHT) {
+                return request;
+            }
+            var shared = new PendingRead<>(key, request);
+            inFlight.put(key, shared);
+            return shared.result;
+        }
     }
 
     private WebClient webClient(Connection connection) {
@@ -183,7 +233,10 @@ public class TinytrafficClient {
         return response.bodyToMono(UpstreamError.class)
                 .mapNotNull(UpstreamError::error)
                 // Anything that is not tinytraffic's JSON error, e.g. the error page of a reverse proxy.
-                .onErrorResume(e -> Mono.empty())
+                .onErrorResume(e -> {
+                    var failure = knownFailure(e);
+                    return failure == null ? Mono.empty() : Mono.error(failure);
+                })
                 .defaultIfEmpty("")
                 .flatMap(message -> Mono.error(failure(status, message, connection)));
     }
@@ -218,9 +271,35 @@ public class TinytrafficClient {
                 "tinytraffic 中没有域名为 " + connection.site() + " 的站点，请先在 tinytraffic 中添加，或在插件设置中填写正确的站点域名。");
     }
 
-    private static TinytrafficException unreachable(Throwable e) {
-        if (e instanceof TimeoutException || e.getCause() instanceof TimeoutException) {
-            return new TinytrafficException(Kind.TIMEOUT, "连接 tinytraffic 超时，请稍后再试。", e);
+    private static TinytrafficException knownFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof TinytrafficException known) {
+                return known;
+            }
+            if (cause instanceof DataBufferLimitException) {
+                return new TinytrafficException(Kind.BAD_RESPONSE, "tinytraffic 响应超过 2 MiB 限制，请缩小查询范围。", error);
+            }
+            if (cause instanceof TimeoutException
+                    || cause instanceof SocketTimeoutException
+                    || cause instanceof ConnectTimeoutException
+                    || cause instanceof io.netty.handler.timeout.TimeoutException) {
+                return new TinytrafficException(Kind.TIMEOUT, "连接 tinytraffic 超时，请稍后再试。", error);
+            }
+        }
+        return null;
+    }
+
+    static TinytrafficException decodeFailure(Throwable error) {
+        var known = knownFailure(error);
+        return known != null
+                ? known
+                : new TinytrafficException(Kind.BAD_RESPONSE, "无法解析 tinytraffic 返回的数据，请确认地址指向的是 tinytraffic。", error);
+    }
+
+    private static TinytrafficException mapFailure(Throwable e) {
+        var known = knownFailure(e);
+        if (known != null) {
+            return known;
         }
         return new TinytrafficException(
                 Kind.UNREACHABLE, "无法连接到 tinytraffic，请检查地址是否正确、服务是否正常运行。如果它部署在内网，还需要在插件设置中开启「允许访问内网地址」。", e);

@@ -9,7 +9,7 @@
     "lint:eslint": "eslint . --fix --cache",
     "lint": "run-s \"lint:*\"",
     "format": "prettier --write --experimental-cli src/",
-    "test:unit": "vitest --passWithNoTests",
+    "test:unit": "vitest",
     "type-check": "vue-tsc --build"
   },
   "dependencies": {

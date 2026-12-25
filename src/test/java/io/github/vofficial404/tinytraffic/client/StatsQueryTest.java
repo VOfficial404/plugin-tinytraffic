@@ -74,6 +74,15 @@ class StatsQueryTest {
     }
 
     @Test
+    void rejectsBareFiltersEvenAfterAValidFilter() {
+        assertThatThrownBy(() -> StatsQuery.from(params("filter", "source:", "filter", null)))
+                .isInstanceOf(ServerWebInputException.class);
+        var missing = params();
+        missing.put("filter", null);
+        assertThatThrownBy(() -> StatsQuery.from(missing)).isInstanceOf(ServerWebInputException.class);
+    }
+
+    @Test
     void keepsAnEmptyFilterValueWhichMeansNone() {
         var query = StatsQuery.from(params("filter", "source:"));
 
@@ -111,6 +120,17 @@ class StatsQueryTest {
                 .isInstanceOf(ServerWebInputException.class);
         assertThatThrownBy(() -> StatsQuery.from(params("period", "custom", "from", "2026-10-31", "to", "2026-10-01")))
                 .isInstanceOf(ServerWebInputException.class);
+    }
+
+    @Test
+    void acceptsOnlyCalendarDatesThatCanBeRepresentedByTheConsole() {
+        for (var date : List.of("0000-01-01", "+10000-01-01", "2025-02-29", "2024-04-31", "2024-2-01")) {
+            assertThatThrownBy(() -> StatsQuery.from(params("period", "custom", "from", date, "to", date)))
+                    .isInstanceOf(ServerWebInputException.class);
+        }
+        assertThat(StatsQuery.from(params("period", "custom", "from", "2024-02-29", "to", "2024-02-29"))
+                        .from())
+                .isEqualTo("2024-02-29");
     }
 
     @Test

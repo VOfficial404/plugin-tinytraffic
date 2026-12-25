@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { errorMessage, quiet, statsApi, type TinytrafficSiteStatus } from '@/api'
+import { siteIdentity, useRealtime, useVisiblePolling } from '@/composables/useRealtime'
 import { linePaths, type Plot } from '@/lib/chart'
 import { formatCount } from '@/lib/format'
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 
 defineProps<{
   editMode?: boolean
@@ -13,31 +14,37 @@ defineProps<{
 const SPARK: Plot = { left: 2, top: 4, width: 196, height: 40 }
 
 const status = ref<TinytrafficSiteStatus>()
-const online = ref<number>()
 const error = ref('')
 const loading = ref(true)
 
-onMounted(async () => {
-  try {
-    const { data } = await statsApi.getTinytrafficSite(quiet)
-    status.value = data
-    if (data.configured) {
-      // The live count is an extra; the widget is still useful without it.
-      statsApi
-        .getTinytrafficRealtime(quiet)
-        .then((response) => (online.value = response.data.visitors))
-        .catch(() => {})
+const siteKey = computed(() => siteIdentity(status.value))
+const { realtime } = useRealtime(siteKey)
+
+// The rolling 24-hour snapshot changes more slowly than the live count.
+useVisiblePolling(
+  computed(() => 'snapshot'),
+  5 * 60_000,
+  async (signal) => {
+    try {
+      const { data } = await statsApi.getTinytrafficSite({ ...quiet, signal })
+      if (signal.aborted) return
+      status.value = data
+      error.value = ''
+    } catch (e) {
+      if (signal.aborted) return
+      status.value = undefined
+      error.value = errorMessage(e)
+    } finally {
+      if (!signal.aborted) loading.value = false
     }
-  } catch (e) {
-    error.value = errorMessage(e)
-  } finally {
-    loading.value = false
-  }
-})
+  },
+)
 
 const sparkline = computed(() => {
   const values = status.value?.site?.sparkline ?? []
-  return values.length > 1 ? linePaths(values, Math.max(1, ...values), SPARK) : null
+  return values.length > 1
+    ? linePaths(values, Math.max(1, ...values.filter(Number.isFinite)), SPARK)
+    : null
 })
 </script>
 
@@ -51,7 +58,7 @@ const sparkline = computed(() => {
       </p>
       <template v-else>
         <div class="tt-widget__label">过去 24 小时访客 · {{ status.domain }}</div>
-        <div class="tt-widget__value">{{ formatCount(status.site?.visitors24h ?? 0) }}</div>
+        <div class="tt-widget__value">{{ formatCount(status.site?.visitors24h) }}</div>
         <svg
           v-if="sparkline"
           class="tt-widget__spark"
@@ -63,9 +70,9 @@ const sparkline = computed(() => {
           <path class="tt-widget__line" :d="sparkline.line" />
         </svg>
         <div class="tt-widget__foot">
-          <span v-if="online !== undefined">
+          <span v-if="realtime !== undefined">
             <span class="tt-widget__dot" aria-hidden="true"></span>
-            {{ formatCount(online) }} 位访客在线
+            {{ formatCount(realtime) }} 位访客在线
           </span>
           <RouterLink v-if="!editMode && !previewMode" :to="{ name: 'Tinytraffic' }">
             查看详情

@@ -12,8 +12,8 @@ import java.util.List;
 @Schema(name = "TinytrafficSite")
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record Site(
-        @Schema(requiredMode = REQUIRED) int id,
-        @Schema(requiredMode = REQUIRED) String domain,
+        @RequiredField @Schema(requiredMode = REQUIRED) int id,
+        @RequiredField @Schema(requiredMode = REQUIRED) String domain,
 
         @Schema(description = "Reporting timezone, an IANA name")
         String timezone,

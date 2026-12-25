@@ -11,8 +11,9 @@ import java.util.List;
 @Schema(name = "TinytrafficBreakdownResult")
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record BreakdownResult(
-        @Schema(requiredMode = REQUIRED) List<BreakdownRow> rows,
+        @RequiredField @Schema(requiredMode = REQUIRED) List<BreakdownRow> rows,
 
+        @RequiredField
         @Schema(requiredMode = REQUIRED, description = "Visitors of the same period and filters, for computing shares")
         @JsonAlias("total_visitors")
         long totalVisitors) {}

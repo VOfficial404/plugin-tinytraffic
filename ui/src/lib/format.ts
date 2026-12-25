@@ -11,26 +11,30 @@ const decimalNumber = new Intl.NumberFormat(LOCALE, {
 })
 
 /** A count in full, e.g. `12,345`. */
-export function formatCount(value: number): string {
-  return fullNumber.format(value)
+export function formatCount(value: number | null | undefined): string {
+  return value != null && Number.isFinite(value) ? fullNumber.format(value) : '–'
 }
 
 /** A count that stays short: in full below 10,000 and compact from there, e.g. `1.2万`. */
 export function formatCompact(value: number): string {
+  if (!Number.isFinite(value)) return '–'
   return Math.abs(value) < 10_000 ? fullNumber.format(value) : compactNumber.format(value)
 }
 
 export function formatDecimal(value: number): string {
+  if (!Number.isFinite(value)) return '–'
   return decimalNumber.format(value)
 }
 
 /** @param value a percentage, e.g. `44.28` */
 export function formatPercent(value: number): string {
+  if (!Number.isFinite(value)) return '–'
   return `${Math.round(value * 10) / 10}%`
 }
 
 /** A length of time in seconds, e.g. `3分22秒`. */
 export function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds)) return '–'
   const total = Math.max(0, Math.round(seconds))
   const h = Math.floor(total / 3600)
   const m = Math.floor((total % 3600) / 60)

@@ -2,6 +2,7 @@
 import type { TinytrafficMetrics } from '@/api'
 import { metrics, type MetricDef, type MetricKey } from '@/lib/dims'
 import { percentChange } from '@/lib/format'
+import { computed } from 'vue'
 
 const props = defineProps<{
   current?: TinytrafficMetrics
@@ -33,12 +34,14 @@ function delta(metric: MetricDef) {
         : `比上一时段${direction === 'up' ? '上升' : '下降'} ${Math.abs(change)}%`,
   }
 }
+
+const tiles = computed(() => metrics.map((metric) => ({ metric, change: delta(metric) })))
 </script>
 
 <template>
   <div class="tt-tiles" role="group" aria-label="选择图表显示的指标">
     <button
-      v-for="metric in metrics"
+      v-for="{ metric, change } in tiles"
       :key="metric.key"
       type="button"
       class="tt-tile"
@@ -50,12 +53,12 @@ function delta(metric: MetricDef) {
       <span class="tt-tile__label">{{ metric.label }}</span>
       <span class="tt-tile__value">{{ current ? metric.format(current[metric.key]) : '–' }}</span>
       <span
-        v-if="delta(metric)"
+        v-if="change"
         class="tt-tile__delta"
-        :class="`tt-tile__delta--${delta(metric)!.tone}`"
-        :aria-label="delta(metric)!.label"
+        :class="`tt-tile__delta--${change.tone}`"
+        :aria-label="change.label"
       >
-        <span aria-hidden="true">{{ delta(metric)!.arrow }}{{ delta(metric)!.text }}</span>
+        <span aria-hidden="true">{{ change.arrow }}{{ change.text }}</span>
       </span>
       <span v-else class="tt-tile__delta" aria-hidden="true">&nbsp;</span>
     </button>

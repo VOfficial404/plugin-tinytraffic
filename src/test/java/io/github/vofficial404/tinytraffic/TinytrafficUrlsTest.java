@@ -56,6 +56,12 @@ class TinytrafficUrlsTest {
                 "//evil.example/s.js",
                 "/\\evil.example/s.js",
                 "s.js",
+                "/stats/a b",
+                "/stats/%2x",
+                "/stats/\nscript.js",
+                "https://example.com:65536/event",
+                "https://example.com:/event",
+                "https:///missing-host",
                 "javascript:alert(1)",
                 "data:text/javascript,alert(1)",
                 "https://user@cdn.example.com/s.js"

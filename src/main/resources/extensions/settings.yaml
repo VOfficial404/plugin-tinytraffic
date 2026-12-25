@@ -31,7 +31,7 @@ spec:
           name: excludeLoggedIn
           label: 不统计已登录用户
           value: false
-          help: "开启后，已登录 Halo 的用户（例如正在预览文章的你）访问时不会加载统计脚本。"
+          help: "开启后，仅向能确认为匿名的访客加载脚本。已登录或无法判断身份时跳过注入。"
         - $formkit: switch
           name: outbound
           label: 统计出站链接点击
@@ -46,7 +46,7 @@ spec:
           name: rssTelemetry
           label: 统计 RSS 阅读量
           value: true
-          help: "需要安装「RSS 订阅」插件。读者在 RSS 阅读器中打开文章时，会记为一次来源是 RSS 的浏览。配置了「读写」权限的 API 密钥后，才能按读者的真实 IP 区分访客和地区。"
+          help: "需要安装「RSS 订阅」插件。阅读器加载统计图片时尝试上报，保留已有的非空 utm_source，默认来源为 RSS。阅读器缓存和服务端的 User-Agent 过滤会影响计数。按读者真实 IP 区分访客和地区需要「读写」权限的 API 密钥。"
         - $formkit: text
           name: scriptUrl
           label: 自定义脚本地址
@@ -54,19 +54,19 @@ spec:
           help: "可选。通过自己的域名反向代理 tinytraffic 时填写，可以是完整地址或以 / 开头的站内路径。留空则使用「tinytraffic 地址」下的 /js/script.js。"
           validation:
             - - matches
-              - "/^(?:https?:\\/)?\\/(?!\\/)/"
+              - '/^ *(?!.*%(?![0-9a-fA-F]{2}))(?:\/(?!\/)|[Hh][Tt][Tt][Pp][Ss]?:\/\/(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:.]+\])(?::(?:[0-9]{1,4}|[0-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?=[\/?# ]|$))[^\s\\\x00-\x1f\x7f<>^`{}|]* *$/'
           validationMessages:
-            matches: "请填写以 http://、https:// 或 / 开头的地址"
+            matches: "请填写不含账号密码的 HTTP(S) 地址或以单个 / 开头的站内路径。请将空格编码为 %20，不要使用反斜杠。"
         - $formkit: text
           name: apiEndpoint
           label: 自定义上报地址
           placeholder: "/stats/api/event"
-          help: "可选。统计脚本上报事件的地址，留空则使用脚本所在域名下的 /api/event。"
+          help: "可选。填写后优先使用。留空且使用默认脚本时，自动保留基本地址中的路径前缀。自定义脚本默认向脚本所在域名的 /api/event 上报。"
           validation:
             - - matches
-              - "/^(?:https?:\\/)?\\/(?!\\/)/"
+              - '/^ *(?!.*%(?![0-9a-fA-F]{2}))(?:\/(?!\/)|[Hh][Tt][Tt][Pp][Ss]?:\/\/(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:.]+\])(?::(?:[0-9]{1,4}|[0-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?=[\/?# ]|$))[^\s\\\x00-\x1f\x7f<>^`{}|]* *$/'
           validationMessages:
-            matches: "请填写以 http://、https:// 或 / 开头的地址"
+            matches: "请填写不含账号密码的 HTTP(S) 地址或以单个 / 开头的站内路径。请将空格编码为 %20，不要使用反斜杠。"
 
     - group: stats
       label: 数据面板

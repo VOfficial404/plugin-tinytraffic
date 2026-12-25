@@ -61,7 +61,7 @@ public record StatsQuery(String period, String from, String to, String interval,
     public record Filter(String dimension, String value) {
 
         static Filter parse(String raw) {
-            var separator = raw.indexOf(':');
+            var separator = raw == null ? -1 : raw.indexOf(':');
             if (separator <= 0) {
                 throw new ServerWebInputException("筛选条件的格式应为“维度:值”。");
             }
@@ -103,6 +103,9 @@ public record StatsQuery(String period, String from, String to, String interval,
         }
 
         var rawFilters = params.getOrDefault("filter", List.of());
+        if (rawFilters == null) {
+            throw new ServerWebInputException("筛选条件的格式应为“维度:值”。");
+        }
         if (rawFilters.size() > MAX_FILTERS) {
             throw new ServerWebInputException("筛选条件过多。");
         }
@@ -128,8 +131,12 @@ public record StatsQuery(String period, String from, String to, String interval,
     }
 
     private static LocalDate parseDate(String value) {
+        var date = StringUtils.trimToEmpty(value);
+        if (date.length() != 10 || date.startsWith("0000")) {
+            return null;
+        }
         try {
-            return value == null ? null : LocalDate.parse(value.trim());
+            return LocalDate.parse(date);
         } catch (DateTimeParseException e) {
             return null;
         }

@@ -2,11 +2,14 @@ package io.github.vofficial404.tinytraffic.client;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.github.vofficial404.tinytraffic.client.TinytrafficClient.Event;
 import io.github.vofficial404.tinytraffic.client.TinytrafficException.Kind;
+import io.github.vofficial404.tinytraffic.endpoint.StatsEndpoint;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -15,10 +18,18 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.core.io.buffer.DataBufferLimitException;
+import org.springframework.test.web.reactive.server.WebTestClient;
 import org.springframework.util.LinkedMultiValueMap;
+import reactor.core.publisher.Mono;
 
 /** Runs the client against a local stand-in that answers like tinytraffic's {@code /api/v1}. */
 class TinytrafficClientTest {
@@ -249,6 +260,231 @@ class TinytrafficClientTest {
 
         assertThat(client.realtime(connection(true)).block(WAIT))
                 .satisfies(realtime -> assertThat(realtime.visitors()).isEqualTo(12));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "null", "{}", "{\"visitors\":null}"})
+    void rejectsEmptyOrIncompleteRealtimeAndRetriesImmediately(String body) {
+        var path = "/api/v1/sites/example.com/realtime";
+        answerJson(path, 200, body);
+        var request = client.realtime(connection(true));
+        assertBadResponse(request);
+        server.removeContext(path);
+        answerJson(path, 200, "{\"visitors\":0}");
+        assertThat(request.block(WAIT).visitors()).isZero();
+        assertThat(requests).hasSize(2);
+    }
+
+    @Test
+    void distinguishesNoContentFromAnEmptySiteList() {
+        answerJson("/api/v1/sites", 204, "");
+        assertBadResponse(client.site(connection(true)));
+        server.removeContext("/api/v1/sites");
+        answerJson("/api/v1/sites", 200, "[]");
+        assertThatThrownBy(() -> client.site(connection(true)).block(WAIT))
+                .satisfies(e -> assertThat(kindOf(e)).isEqualTo(Kind.NOT_FOUND));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"current\":null}", "{\"current\":{\"visitors\":0}}"})
+    void rejectsMissingAggregateMetrics(String json) {
+        answerJson("/api/v1/sites/example.com/aggregate", 200, json);
+        assertBadResponse(client.aggregate(connection(true), query()));
+    }
+
+    @Test
+    void rejectsMissingTotalsAndNullElements() {
+        answerJson("/api/v1/sites", 200, "[null]");
+        answerJson("/api/v1/sites/example.com/timeseries", 200, "{\"points\":[null]}");
+        answerJson("/api/v1/sites/example.com/breakdown/page", 200, "{\"rows\":[]}");
+        assertBadResponse(client.site(connection(true)));
+        assertBadResponse(client.timeseries(connection(true), query()));
+        assertBadResponse(client.breakdown(connection(true), "page", query(), 10));
+    }
+
+    private static void assertBadResponse(Mono<?> request) {
+        assertThatThrownBy(() -> request.block(WAIT))
+                .satisfies(e -> assertThat(kindOf(e)).isEqualTo(Kind.BAD_RESPONSE));
+    }
+
+    private static String paddedJson(int bytes) {
+        var json = "{\"visitors\":17}";
+        return json + " ".repeat(bytes - json.length());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {256 * 1024 + 1, 2 * 1024 * 1024})
+    void decodesUpToTheFullResponseLimit(int bytes) {
+        answerJson("/api/v1/sites/example.com/realtime", 200, paddedJson(bytes));
+        assertThat(client.realtime(connection(true)).block(WAIT).visitors()).isEqualTo(17);
+    }
+
+    @Test
+    void reportsOneByteOverTheLimitSeparatelyFromMalformedJson() {
+        answerJson("/api/v1/sites/example.com/realtime", 200, paddedJson(2 * 1024 * 1024 + 1));
+        assertThatThrownBy(() -> client.realtime(connection(true)).block(WAIT))
+                .satisfies(e -> assertThat(kindOf(e)).isEqualTo(Kind.BAD_RESPONSE))
+                .hasMessageContaining("2 MiB");
+        answerJson("/api/v1/sites", 200, "[");
+        assertThatThrownBy(() -> client.site(connection(true)).block(WAIT)).hasMessageContaining("解析");
+    }
+
+    @Test
+    void returnsGatewayErrorsAndRecoversThroughTheConsoleRoute() {
+        var connections = mock(ConnectionResolver.class);
+        when(connections.resolve()).thenReturn(Mono.just(connection(true)));
+        var http = WebTestClient.bindToRouterFunction(new StatsEndpoint(connections, client).endpoint())
+                .build();
+        var path = "/api/v1/sites/example.com/realtime";
+        for (var invalid : List.of("", "null", "{}", paddedJson(2 * 1024 * 1024 + 1))) {
+            answerJson(path, 200, invalid);
+            http.get().uri("/stats/realtime").exchange().expectStatus().isEqualTo(502);
+            server.removeContext(path);
+        }
+        answerJson(path, 200, paddedJson(512 * 1024));
+        http.get()
+                .uri("/stats/realtime")
+                .exchange()
+                .expectStatus()
+                .isOk()
+                .expectBody()
+                .jsonPath("$.visitors")
+                .isEqualTo(17);
+        assertThat(requests).hasSize(5);
+    }
+
+    @Test
+    void recognizesNestedTimeoutAndSizeFailuresDuringDecoding() {
+        for (var cause : List.of(new TimeoutException(), io.netty.handler.timeout.ReadTimeoutException.INSTANCE)) {
+            var wrapped = new RuntimeException(new IOException(cause));
+            assertThat(TinytrafficClient.decodeFailure(wrapped).getKind()).isEqualTo(Kind.TIMEOUT);
+        }
+        var wrapped = new RuntimeException(new IOException(new DataBufferLimitException("too large")));
+        assertThat(TinytrafficClient.decodeFailure(wrapped)).hasMessageContaining("2 MiB");
+    }
+
+    // Hold the first response until every subscription has registered, without relying on sleeps or timing races.
+    private CountDownLatch holdResponses(String json) {
+        var release = new CountDownLatch(1);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                record(exchange);
+                if (!release.await(5, TimeUnit.SECONDS)) {
+                    throw new IOException("Timed out waiting for subscriptions");
+                }
+                var bytes = json.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        return release;
+    }
+
+    @Test
+    void sharesOnlyIdenticalPendingReadsAndRefreshesAfterCompletion() throws Exception {
+        var release = holdResponses("{\"rows\":[],\"total_visitors\":0}");
+        var c = connection(true);
+        var first = client.breakdown(c, "page", query(), 10);
+        var done = Mono.when(
+                        first,
+                        client.breakdown(connection(true), "page", query(), 10),
+                        client.breakdown(c, "page", query(), 11),
+                        client.breakdown(c, "page", query("filter", "source:"), 10),
+                        client.breakdown(c, "source", query(), 10))
+                .toFuture();
+        release.countDown();
+        done.get(15, TimeUnit.SECONDS);
+        assertThat(requests).hasSize(4);
+        first.block(WAIT);
+        assertThat(requests).hasSize(5);
+    }
+
+    @Test
+    void cancellingOneReaderKeepsTheOtherSubscriptionAlive() throws Exception {
+        var release = holdResponses("{\"visitors\":7}");
+        var read = client.realtime(connection(true));
+        var first = read.toFuture();
+        var second = read.toFuture();
+        first.cancel(true);
+        release.countDown();
+        assertThat(second.get(15, TimeUnit.SECONDS).visitors()).isEqualTo(7);
+        assertThat(requests).hasSize(1);
+    }
+
+    @Test
+    void aRefreshAfterTheLastReaderCancelsStartsANewRead() throws Exception {
+        var arrived = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                record(exchange);
+                boolean isFirst = requests.size() == 1;
+                arrived.countDown();
+                if (!release.await(5, TimeUnit.SECONDS)) {
+                    throw new IOException("Timed out waiting for cancellation");
+                }
+                var body = (isFirst ? "{\"visitors\":3}" : "{\"visitors\":9}").getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        var read = client.realtime(connection(true));
+        var first = read.toFuture();
+        try {
+            assertThat(arrived.await(5, TimeUnit.SECONDS)).isTrue();
+            first.cancel(true);
+            var next = read.toFuture();
+            release.countDown();
+            assertThat(next.get(15, TimeUnit.SECONDS).visitors()).isEqualTo(9);
+            assertThat(requests).hasSize(2);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void isolatesConcurrentSiteLookupsAcrossSettingsChanges() throws Exception {
+        var release = holdResponses("[{\"id\":1,\"domain\":\"example.com\"},{\"id\":2,\"domain\":\"other.com\"}]");
+        var c = connection(true);
+        var rotated = new Connection(c.baseUri(), c.site(), "rotated", true);
+        var other = new Connection(c.baseUri(), "other.com", API_KEY, true);
+        var moved = new Connection(c.baseUri().resolve("/new"), c.site(), API_KEY, true);
+        var done = Mono.zip(
+                        client.site(c),
+                        client.site(connection(true)),
+                        client.site(rotated),
+                        client.site(other),
+                        client.site(moved))
+                .toFuture();
+        try {
+            assertThatThrownBy(() -> client.site(connection(false)).block(WAIT))
+                    .satisfies(e -> assertThat(kindOf(e)).isEqualTo(Kind.BLOCKED_ADDRESS));
+        } finally {
+            release.countDown();
+        }
+        var sites = done.get(15, TimeUnit.SECONDS);
+        assertThat(sites.getT1().id()).isEqualTo(1);
+        assertThat(sites.getT4().id()).isEqualTo(2);
+        assertThat(requests).hasSize(4);
+        assertThat(requests).extracting(Seen::authorization).containsOnlyOnce("Bearer rotated");
+        assertThat(requests).extracting(Seen::path).containsOnlyOnce("/new/api/v1/sites");
+    }
+
+    @Test
+    void neverCombinesConcurrentWrites() throws Exception {
+        var release = holdResponses("{}");
+        var event = new Event("pageview", "https://example.com/", "example.com", null);
+        var write = client.sendEvent(connection(true), event, "agent", null);
+        var done = Mono.when(write, write).toFuture();
+        release.countDown();
+        done.get(15, TimeUnit.SECONDS);
+        assertThat(requests).extracting(Seen::method).containsExactly("POST", "POST");
     }
 
     @Test

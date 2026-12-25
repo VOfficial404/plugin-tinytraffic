@@ -9,7 +9,7 @@ import io.swagger.v3.oas.annotations.media.Schema;
 @Schema(name = "TinytrafficAggregateResult")
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record AggregateResult(
-        @Schema(requiredMode = REQUIRED) Metrics current,
+        @RequiredField @Schema(requiredMode = REQUIRED) Metrics current,
 
         @Schema(description = "Absent for the period \"all\"")
         Metrics previous,

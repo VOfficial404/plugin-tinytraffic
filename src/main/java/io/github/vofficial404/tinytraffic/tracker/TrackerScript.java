@@ -4,6 +4,8 @@ import io.github.vofficial404.tinytraffic.TinytrafficUrls;
 import io.github.vofficial404.tinytraffic.setting.BasicSetting;
 import io.github.vofficial404.tinytraffic.setting.TrackerSetting;
 import java.util.Optional;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.web.util.HtmlUtils;
 
 /**
@@ -13,6 +15,7 @@ import org.springframework.web.util.HtmlUtils;
  * <script defer data-domain="example.com" src="https://stats.example.com/js/script.js"></script>
  * }</pre>
  */
+@Slf4j
 public final class TrackerScript {
 
     static final String SCRIPT_PATH = "/js/script.js";
@@ -24,10 +27,18 @@ public final class TrackerScript {
         if (!tracker.isEnabled()) {
             return Optional.empty();
         }
-        var src = TinytrafficUrls.scriptReference(tracker.scriptUrl())
-                .or(() -> TinytrafficUrls.baseUri(basic.endpoint()).map(base -> base + SCRIPT_PATH));
+        var src = override("scriptUrl", tracker.scriptUrl());
+        var api = override("apiEndpoint", tracker.apiEndpoint());
         if (src.isEmpty()) {
-            return Optional.empty();
+            var base = TinytrafficUrls.baseUri(basic.endpoint());
+            if (base.isEmpty()) {
+                return Optional.empty();
+            }
+            src = base.map(uri -> uri + SCRIPT_PATH);
+            // The default script infers only its origin, losing a reverse proxy's path prefix.
+            if (api.isEmpty() && !base.get().getRawPath().isEmpty()) {
+                api = Optional.of(base.get() + "/api/event");
+            }
         }
 
         var tag = new StringBuilder("<script defer");
@@ -35,7 +46,7 @@ public final class TrackerScript {
         if (domain != null) {
             attribute(tag, "data-domain", domain);
         }
-        TinytrafficUrls.scriptReference(tracker.apiEndpoint()).ifPresent(api -> attribute(tag, "data-api", api));
+        api.ifPresent(url -> attribute(tag, "data-api", url));
         if (tracker.isHashMode()) {
             tag.append(" data-hash");
         }
@@ -44,6 +55,14 @@ public final class TrackerScript {
         }
         attribute(tag, "src", src.get());
         return Optional.of(tag.append("></script>\n").toString());
+    }
+
+    private static Optional<String> override(String field, String value) {
+        var reference = TinytrafficUrls.scriptReference(value);
+        if (reference.isEmpty() && StringUtils.isNotBlank(value)) {
+            log.warn("Invalid tinytraffic tracker.{} address, using the default for this field", field);
+        }
+        return reference;
     }
 
     private static void attribute(StringBuilder tag, String name, String value) {

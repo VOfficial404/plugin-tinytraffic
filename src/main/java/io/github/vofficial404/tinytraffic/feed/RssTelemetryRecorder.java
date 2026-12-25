@@ -1,102 +1,149 @@
 package io.github.vofficial404.tinytraffic.feed;
 
-import io.github.vofficial404.tinytraffic.client.Connection;
 import io.github.vofficial404.tinytraffic.client.ConnectionResolver;
 import io.github.vofficial404.tinytraffic.client.TinytrafficClient;
 import io.github.vofficial404.tinytraffic.client.TinytrafficClient.Event;
+import io.github.vofficial404.tinytraffic.client.TinytrafficException;
 import io.github.vofficial404.tinytraffic.setting.TrackerSetting;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.StringJoiner;
+import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
-import org.springframework.web.util.UriComponentsBuilder;
+import org.springframework.web.util.UriUtils;
 import reactor.core.publisher.Mono;
 import run.halo.app.infra.ExternalUrlSupplier;
 import run.halo.app.plugin.ReactiveSettingFetcher;
 import run.halo.feed.TelemetryEventInfo;
 import run.halo.feed.TelemetryRecorder;
 
-/**
- * Reports content views from RSS readers to tinytraffic. The RSS plugin puts a one-pixel image into every feed item and
- * calls this recorder when a reader loads it.
- *
- * <p>Each view is sent as a pageview of the post with the source {@code RSS}, so it shows up next to the visits of the
- * site itself and can be told apart in the Sources panel.
- */
+/** Reports tracking pixel loads from PluginFeed as pageviews, preserving explicit campaign sources. */
 @Slf4j
 @RequiredArgsConstructor
 public class RssTelemetryRecorder implements TelemetryRecorder {
 
     static final String SOURCE = "RSS";
 
-    private static final Duration TIMEOUT = Duration.ofSeconds(20);
+    // Bound the time a slow collector can occupy a worker in Feed's own queue.
+    private static final Duration TIMEOUT = Duration.ofSeconds(3);
+    private static final Pattern UNESCAPED = Pattern.compile("%(?![0-9a-fA-F]{2})|[^\\x21-\\x7e]+|[\"<>^`{|}]");
 
     private final ReactiveSettingFetcher settingFetcher;
     private final ConnectionResolver connections;
     private final TinytrafficClient tinytraffic;
     private final ExternalUrlSupplier externalUrl;
 
-    /** Called by the RSS plugin on a worker thread of its own, so blocking here is fine. */
     @Override
     public void record(TelemetryEventInfo eventInfo) {
         try {
             send(eventInfo).block(TIMEOUT);
         } catch (RuntimeException e) {
-            // A lost view must not disturb the RSS plugin.
-            log.debug("Failed to report an RSS view to tinytraffic: {}", e.getMessage());
+            // Never log visitor details, query strings or exception messages from the network.
+            if (e instanceof TinytrafficException failure) {
+                log.debug("RSS view rejected by tinytraffic client: {}", failure.getKind());
+            } else if (e.getCause() instanceof TimeoutException) {
+                log.debug("RSS view cancelled after waiting {} ms for tinytraffic", TIMEOUT.toMillis());
+            } else {
+                log.debug("RSS view failed: {}", e.getClass().getSimpleName());
+            }
         }
     }
 
     Mono<Void> send(TelemetryEventInfo eventInfo) {
-        return TrackerSetting.fetch(settingFetcher)
-                .filter(TrackerSetting::isRssTelemetry)
-                .flatMap(tracker -> connections.resolve())
-                .filter(connection -> connection.baseUri() != null && connection.site() != null)
-                .flatMap(connection -> send(connection, eventInfo));
-    }
-
-    private Mono<Void> send(Connection connection, TelemetryEventInfo eventInfo) {
-        var pageUrl = pageUrl(eventInfo.getPageUrl(), externalUrl.getRaw());
-        // tinytraffic drops requests without a browser-like user agent, so there is nothing to report without one.
-        if (pageUrl == null || StringUtils.isBlank(eventInfo.getUserAgent())) {
+        if (eventInfo == null || StringUtils.isBlank(eventInfo.getUserAgent())) {
             return Mono.empty();
         }
-        var event = new Event("pageview", pageUrl, connection.site(), eventInfo.getReferrer());
-        return tinytraffic.sendEvent(connection, event, eventInfo.getUserAgent(), eventInfo.getIp());
+        var page = parsePage(eventInfo.getPageUrl());
+        if (page == null) {
+            return Mono.empty();
+        }
+        return TrackerSetting.fetch(settingFetcher)
+                .filter(TrackerSetting::isRssTelemetry)
+                .mapNotNull(ignored -> resolvePage(page, page.isAbsolute() ? null : externalUrl.getRaw()))
+                .flatMap(url -> connections
+                        .resolve()
+                        .filter(connection -> connection.baseUri() != null && StringUtils.isNotBlank(connection.site()))
+                        .flatMap(connection -> {
+                            var event = new Event("pageview", url, connection.site(), eventInfo.getReferrer());
+                            return tinytraffic.sendEvent(
+                                    connection, event, eventInfo.getUserAgent(), eventInfo.getIp());
+                        }));
     }
 
-    /**
-     * The RSS plugin reports the path of the post. tinytraffic needs an absolute URL, and reads the source of a visit
-     * from its {@code utm_source} parameter.
-     *
-     * @return the absolute URL of the page tagged with the source {@link #SOURCE}, or {@code null} when it cannot be
-     *     built
-     */
     static String pageUrl(String page, URL siteUrl) {
-        if (StringUtils.isBlank(page)) {
+        var parsed = parsePage(page);
+        return parsed == null ? null : resolvePage(parsed, siteUrl);
+    }
+
+    private static URI parsePage(String page) {
+        if (StringUtils.isBlank(page)
+                || page.startsWith("//")
+                || page.indexOf('\\') >= 0
+                || page.chars().anyMatch(Character::isISOControl)) {
             return null;
         }
         try {
-            var uri = new URI(page.trim());
-            if (!uri.isAbsolute()) {
-                if (siteUrl == null) {
-                    return null;
-                }
-                uri = siteUrl.toURI().resolve(uri);
-            }
-            if (!("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))) {
+            // WebFlux decodes the Feed path. Escape only raw characters, leaving %HH and delimiters intact.
+            var encoded =
+                    UNESCAPED.matcher(page).replaceAll(match -> UriUtils.encode(match.group(), StandardCharsets.UTF_8));
+            var uri = new URI(encoded);
+            if (uri.isAbsolute() ? !isWebPage(uri) : StringUtils.isBlank(uri.getRawPath())) {
                 return null;
             }
-            var builder = UriComponentsBuilder.fromUri(uri);
-            if (!builder.build().getQueryParams().containsKey("utm_source")) {
-                builder.queryParam("utm_source", SOURCE);
-            }
-            return builder.build(true).toUriString();
-        } catch (URISyntaxException | IllegalArgumentException e) {
+            return uri;
+        } catch (URISyntaxException e) {
             return null;
         }
+    }
+
+    private static boolean isWebPage(URI uri) {
+        return ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                && uri.getHost() != null
+                && uri.getRawUserInfo() == null;
+    }
+
+    private static String resolvePage(URI page, URL siteUrl) {
+        if (!page.isAbsolute()) {
+            if (siteUrl == null) {
+                return null;
+            }
+            try {
+                var base = siteUrl.toURI();
+                if (!isWebPage(base)) {
+                    return null;
+                }
+                page = base.resolve(page);
+            } catch (URISyntaxException e) {
+                return null;
+            }
+        }
+        // Keep the order, duplicates and escaping of unrelated parameters, including literal '+'.
+        var query = new StringJoiner("&");
+        boolean hasSource = false;
+        for (var parameter : StringUtils.defaultString(page.getRawQuery()).split("&")) {
+            if (parameter.isEmpty()) {
+                continue;
+            }
+            if (parameter.equals("utm_source") || parameter.startsWith("utm_source=")) {
+                var source = StringUtils.substringAfter(parameter, "=");
+                if (UriUtils.decode(source.replace('+', ' '), StandardCharsets.UTF_8)
+                        .isBlank()) {
+                    continue;
+                }
+                hasSource = true;
+            }
+            query.add(parameter);
+        }
+        if (!hasSource) {
+            query.add("utm_source=" + SOURCE);
+        }
+        var fragment = page.getRawFragment() == null ? "" : "#" + page.getRawFragment();
+        return page.getScheme() + "://" + page.getRawAuthority() + page.getRawPath() + "?" + query + fragment;
     }
 }

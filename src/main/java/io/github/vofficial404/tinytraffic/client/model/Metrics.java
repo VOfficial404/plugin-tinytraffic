@@ -10,20 +10,23 @@ import io.swagger.v3.oas.annotations.media.Schema;
 @Schema(name = "TinytrafficMetrics")
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record Metrics(
-        @Schema(requiredMode = REQUIRED, description = "Unique visitors")
+        @RequiredField @Schema(requiredMode = REQUIRED, description = "Unique visitors")
         long visitors,
 
-        @Schema(requiredMode = REQUIRED, description = "Sessions")
+        @RequiredField @Schema(requiredMode = REQUIRED, description = "Sessions")
         long visits,
 
-        @Schema(requiredMode = REQUIRED) long pageviews,
+        @RequiredField @Schema(requiredMode = REQUIRED) long pageviews,
 
-        @Schema(requiredMode = REQUIRED) @JsonAlias("views_per_visit")
+        @RequiredField @Schema(requiredMode = REQUIRED) @JsonAlias("views_per_visit")
         double viewsPerVisit,
 
+        @RequiredField
         @Schema(requiredMode = REQUIRED, description = "Percentage of visits with a single event")
         @JsonAlias("bounce_rate")
         double bounceRate,
 
-        @Schema(requiredMode = REQUIRED, description = "Average visit length in seconds") @JsonAlias("visit_duration")
+        @RequiredField
+        @Schema(requiredMode = REQUIRED, description = "Average visit length in seconds")
+        @JsonAlias("visit_duration")
         double visitDuration) {}

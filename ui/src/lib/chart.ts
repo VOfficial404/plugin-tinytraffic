@@ -5,12 +5,13 @@
  *
  * @param max the largest value to show
  * @param target roughly how many steps the axis should have
+ * @param minStep smallest difference the metric formatter can display
  */
-export function niceTicks(max: number, target = 4): number[] {
+export function niceTicks(max: number, target = 4, minStep = 0): number[] {
   if (!Number.isFinite(max) || max <= 0) {
     return [0, 1]
   }
-  const rough = max / target
+  const rough = Math.max(minStep, max / target)
   const magnitude = 10 ** Math.floor(Math.log10(rough))
   const normalized = rough / magnitude
   const step = (normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10) * magnitude
@@ -79,15 +80,22 @@ export function linePaths(
   max: number,
   plot: Plot,
 ): { line: string; area: string } {
-  if (values.length === 0) {
-    return { line: '', area: '' }
-  }
-  const points = values.map(
-    (value, index) => `${round(xAt(index, values.length, plot))},${round(yAt(value, max, plot))}`,
-  )
-  const line = `M${points.join('L')}`
   const baseline = round(plot.top + plot.height)
-  const first = round(xAt(0, values.length, plot))
-  const last = round(xAt(values.length - 1, values.length, plot))
-  return { line, area: `${line}L${last},${baseline}L${first},${baseline}Z` }
+  let line = ''
+  let area = ''
+  let segment = ''
+  let first = 0
+  // Close each continuous run independently so missing buckets leave a gap.
+  values.forEach((value, index) => {
+    if (!Number.isFinite(value)) return
+    const x = round(xAt(index, values.length, plot))
+    if (!segment) first = x
+    segment += `${segment ? 'L' : 'M'}${x},${round(yAt(value, max, plot))}`
+    if (!Number.isFinite(values[index + 1])) {
+      line += segment
+      area += `${segment}L${x},${baseline}L${first},${baseline}Z`
+      segment = ''
+    }
+  })
+  return { line, area }
 }

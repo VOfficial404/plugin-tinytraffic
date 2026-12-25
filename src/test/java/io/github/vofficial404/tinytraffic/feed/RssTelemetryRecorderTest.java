@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.github.vofficial404.tinytraffic.client.Connection;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import reactor.core.publisher.Mono;
 import run.halo.app.infra.ExternalUrlSupplier;
 import run.halo.app.plugin.ReactiveSettingFetcher;
@@ -84,13 +86,50 @@ class RssTelemetryRecorderTest {
     }
 
     @Test
+    void sendsTheDecodedPathFromAFeedPixelExactlyOnce() {
+        var pixel = URI.create(
+                "https://example.com/plugins/feed/assets/telemetry.gif" + "?url=/archives/%E4%BD%A0%E5%A5%BD%20Halo");
+        var request = MockServerHttpRequest.method(org.springframework.http.HttpMethod.GET, pixel)
+                .build();
+        var decoded = request.getQueryParams().getFirst("url");
+        assertThat(decoded).isEqualTo("/archives/你好 Halo");
+        recorder.record(view().setPageUrl(decoded));
+        verify(tinytraffic)
+                .sendEvent(
+                        CONNECTION,
+                        new Event(
+                                "pageview",
+                                "https://example.com/archives/%E4%BD%A0%E5%A5%BD%20Halo?utm_source=RSS",
+                                "example.com",
+                                "https://reader.example/"),
+                        USER_AGENT,
+                        "203.0.113.9");
+    }
+
+    @Test
+    void cancelsAStalledReportWithoutFailingTheFeedWorker() {
+        var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        when(tinytraffic.sendEvent(any(), any(), any(), any()))
+                .thenReturn(Mono.<Void>never().doOnCancel(() -> cancelled.set(true)));
+        recorder.record(view());
+        assertThat(cancelled).isTrue();
+    }
+
+    @Test
     void reportsNothingWhenSwitchedOff() {
         when(settingFetcher.fetch(TrackerSetting.GROUP, TrackerSetting.class))
                 .thenReturn(Mono.just(new TrackerSetting(null, null, null, null, null, null, false)));
 
         recorder.record(view());
 
-        verify(tinytraffic, never()).sendEvent(any(), any(), any(), any());
+        verifyNoInteractions(externalUrl, connections, tinytraffic);
+    }
+
+    @Test
+    void skipsRelativePagesWithoutAnExternalAddress() {
+        when(externalUrl.getRaw()).thenReturn(null);
+        recorder.record(view());
+        verifyNoInteractions(connections, tinytraffic);
     }
 
     @Test
@@ -116,8 +155,11 @@ class RssTelemetryRecorderTest {
     void reportsNothingWithoutAUserAgentOrAPage() {
         recorder.record(view().setUserAgent(" "));
         recorder.record(view().setPageUrl(null));
+        recorder.record(null);
+        recorder.record(view().setPageUrl("ftp://example.com/a"));
+        recorder.record(view().setPageUrl("//example.com/a"));
 
-        verify(tinytraffic, never()).sendEvent(any(), any(), any(), any());
+        verifyNoInteractions(settingFetcher, connections, externalUrl, tinytraffic);
     }
 
     @Test
@@ -164,6 +206,49 @@ class RssTelemetryRecorderTest {
         assertThat(RssTelemetryRecorder.pageUrl("  ", site)).isNull();
         assertThat(RssTelemetryRecorder.pageUrl("/archives/hello", null)).isNull();
         assertThat(RssTelemetryRecorder.pageUrl("javascript:alert(1)", site)).isNull();
-        assertThat(RssTelemetryRecorder.pageUrl("/a b", site)).isNull();
+        assertThat(RssTelemetryRecorder.pageUrl("//other.example/a", site)).isNull();
+        assertThat(RssTelemetryRecorder.pageUrl("https:/missing-host", site)).isNull();
+        assertThat(RssTelemetryRecorder.pageUrl("?x=1", site)).isNull();
+        assertThat(RssTelemetryRecorder.pageUrl("#fragment", site)).isNull();
+        assertThat(RssTelemetryRecorder.pageUrl("/a\nb", site)).isNull();
+    }
+
+    @Test
+    void preservesEscapesInDecodedFeedPathsAndQueries() throws Exception {
+        var site = URI.create("https://example.com/blog/").toURL();
+        assertThat(RssTelemetryRecorder.pageUrl("/a b", site)).isEqualTo("https://example.com/a%20b?utm_source=RSS");
+        assertThat(RssTelemetryRecorder.pageUrl("文章/中 文%2f%20%25?x=中 文&x=a+b%26c#节", site))
+                .isEqualTo("https://example.com/blog/%E6%96%87%E7%AB%A0/%E4%B8%AD%20%E6%96%87%2f%20%25"
+                        + "?x=%E4%B8%AD%20%E6%96%87&x=a+b%26c&utm_source=RSS#%E8%8A%82");
+        assertThat(RssTelemetryRecorder.pageUrl("https://example.com/100% 好?utm_source=原%20文", null))
+                .isEqualTo("https://example.com/100%25%20%E5%A5%BD?utm_source=%E5%8E%9F%20%E6%96%87");
+    }
+
+    @Test
+    void replacesOnlyEmptySources() throws Exception {
+        var site = URI.create("https://example.com").toURL();
+        for (var empty : java.util.List.of("utm_source", "utm_source=", "utm_source=%20", "utm_source=+")) {
+            assertThat(RssTelemetryRecorder.pageUrl("/a?" + empty + "&p=1#top", site))
+                    .isEqualTo("https://example.com/a?p=1&utm_source=RSS#top");
+        }
+        assertThat(RssTelemetryRecorder.pageUrl("/a?utm_source=&utm_source=mail", site))
+                .isEqualTo("https://example.com/a?utm_source=mail");
+    }
+
+    @Test
+    void passesThroughReaderAgentAndSkipsSiteLookupForAbsolutePages() {
+        recorder.record(view().setPageUrl("https://example.com/中 文").setUserAgent("FeedReader/1.0"));
+
+        verify(externalUrl, never()).getRaw();
+        verify(tinytraffic)
+                .sendEvent(
+                        CONNECTION,
+                        new Event(
+                                "pageview",
+                                "https://example.com/%E4%B8%AD%20%E6%96%87?utm_source=RSS",
+                                "example.com",
+                                "https://reader.example/"),
+                        "FeedReader/1.0",
+                        "203.0.113.9");
     }
 }

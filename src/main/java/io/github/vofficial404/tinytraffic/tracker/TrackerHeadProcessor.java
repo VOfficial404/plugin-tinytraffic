@@ -25,9 +25,11 @@ public class TrackerHeadProcessor implements TemplateHeadProcessor {
 
     @Override
     public Mono<Void> process(ITemplateContext context, IModel model, IElementModelStructureHandler structureHandler) {
-        return Mono.zip(BasicSetting.fetch(settingFetcher), TrackerSetting.fetch(settingFetcher))
-                .filter(settings -> !(settings.getT2().isExcludeLoggedIn() && isLoggedIn(context)))
-                .flatMap(settings -> Mono.justOrEmpty(TrackerScript.render(settings.getT1(), settings.getT2())))
+        return Mono.defer(() -> TrackerSetting.fetch(settingFetcher))
+                .filter(TrackerSetting::isEnabled)
+                .filter(tracker -> !tracker.isExcludeLoggedIn() || isAnonymous(context))
+                .flatMap(tracker -> BasicSetting.fetch(settingFetcher)
+                        .flatMap(basic -> Mono.justOrEmpty(TrackerScript.render(basic, tracker))))
                 .doOnNext(script -> model.add(context.getModelFactory().createText(script)))
                 // The page must still render when the settings cannot be read.
                 .onErrorResume(e -> {
@@ -37,14 +39,13 @@ public class TrackerHeadProcessor implements TemplateHeadProcessor {
                 .then();
     }
 
-    /** Reads the signed-in user the way themes do, through the {@code #authentication} expression object. */
-    private static boolean isLoggedIn(ITemplateContext context) {
+    /** Only inject for a positively identified anonymous visitor when exclusion is enabled. */
+    private static boolean isAnonymous(ITemplateContext context) {
         try {
             var object = context.getExpressionObjects().getObject("authentication");
-            return object instanceof Authentication authentication
-                    && authentication.isAuthenticated()
-                    && !(authentication instanceof AnonymousAuthenticationToken)
-                    && !AnonymousUserConst.isAnonymousUser(authentication.getName());
+            return object instanceof AnonymousAuthenticationToken
+                    || (object instanceof Authentication authentication
+                            && AnonymousUserConst.isAnonymousUser(authentication.getName()));
         } catch (RuntimeException e) {
             log.debug("Could not tell whether the visitor is signed in", e);
             return false;

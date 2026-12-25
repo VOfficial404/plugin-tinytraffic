@@ -80,21 +80,51 @@ class ResourcesTest {
         var setting = documents("extensions/settings.yaml").get(0);
         List<Map<String, Object>> forms = cast(map(setting, "spec").get("forms"));
         List<Map<String, Object>> schema = cast(forms.get(1).get("formSchema"));
-        var field = schema.stream()
-                .filter(candidate -> "scriptUrl".equals(candidate.get("name")))
-                .findFirst()
-                .orElseThrow();
+        for (var name : List.of("scriptUrl", "apiEndpoint")) {
+            var field = schema.stream()
+                    .filter(candidate -> name.equals(candidate.get("name")))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(map(field, "validationMessages").get("matches")).isInstanceOf(String.class);
+            checkAddressPattern(field);
+        }
+    }
+
+    private static void checkAddressPattern(Map<String, Object> field) {
         List<List<String>> validation = cast(field.get("validation"));
+        assertThat(validation.getFirst().getFirst()).isEqualTo("matches");
         var literal = validation.get(0).get(1);
         // FormKit takes a regular expression written as /…/.
         assertThat(literal).startsWith("/").endsWith("/");
         var pattern = Pattern.compile(literal.substring(1, literal.length() - 1));
 
-        for (var accepted : List.of("/stats/js/script.js", "https://cdn.example.com/s.js", "http://a.example/s.js")) {
+        for (var accepted : List.of(
+                "/stats/js/script.js",
+                "https://cdn.example.com/s.js",
+                "http://a.example/s.js",
+                " HTTPS://localhost:8090/路径?a=b%20c&d=1 ",
+                "http://[::1]:8080/api/event",
+                "/s.js?a=1&b=\"2\"",
+                "/stats/api/event?target=https://example.com/@me")) {
             assertThat(pattern.matcher(accepted).find()).as(accepted).isTrue();
             assertThat(TinytrafficUrls.scriptReference(accepted)).as(accepted).isPresent();
         }
-        for (var rejected : List.of("//evil.example/s.js", "s.js", "javascript:alert(1)")) {
+        for (var rejected : List.of(
+                "//evil.example/s.js",
+                "s.js",
+                "javascript:alert(1)",
+                "/\\host/s.js",
+                "/a b",
+                "/bad%xy",
+                "https://",
+                "https:///s.js",
+                "https://user@host/s.js",
+                "http://host:abc/",
+                "https://host/a\\b",
+                "/a\nb",
+                "/\t/evil.example",
+                "https://host:65536/",
+                "http://host:/")) {
             assertThat(pattern.matcher(rejected).find()).as(rejected).isFalse();
             assertThat(TinytrafficUrls.scriptReference(rejected)).as(rejected).isEmpty();
         }

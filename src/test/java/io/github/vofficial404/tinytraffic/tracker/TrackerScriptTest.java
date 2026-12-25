@@ -45,6 +45,32 @@ class TrackerScriptTest {
     }
 
     @Test
+    void keepsTheProxyPrefixOnBothDefaultUrls() {
+        var basic = new BasicSetting("https://stats.example.com:8443/a%20b/stats//", null);
+        assertThat(TrackerScript.render(basic, DEFAULTS))
+                .contains("<script defer data-api=\"https://stats.example.com:8443/a%20b/stats/api/event\""
+                        + " src=\"https://stats.example.com:8443/a%20b/stats/js/script.js\"></script>\n");
+    }
+
+    @Test
+    void explicitCollectorWinsOverTheProxyPrefix() {
+        var basic = new BasicSetting("https://example.com/stats", null);
+        var tracker = new TrackerSetting(null, null, null, null, " ", "/collect?a=1&b=2", null);
+        assertThat(TrackerScript.render(basic, tracker))
+                .contains("<script defer data-api=\"/collect?a=1&amp;b=2\""
+                        + " src=\"https://example.com/stats/js/script.js\"></script>\n");
+    }
+
+    @Test
+    void customScriptKeepsItsOwnCollectorEvenWithAPrefixedOrMissingBase() {
+        var tracker = new TrackerSetting(null, null, null, null, "/proxy/s.js", null, null);
+        for (var base : java.util.List.of("https://example.com/stats", "")) {
+            assertThat(TrackerScript.render(new BasicSetting(base, null), tracker))
+                    .contains("<script defer src=\"/proxy/s.js\"></script>\n");
+        }
+    }
+
+    @Test
     void rendersNothingWhenSwitchedOff() {
         var basic = new BasicSetting("https://stats.example.com", "example.com");
         var tracker = new TrackerSetting(false, null, null, null, null, null, null);

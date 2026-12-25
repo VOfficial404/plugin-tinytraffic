@@ -10,4 +10,4 @@ import java.util.List;
 @Schema(name = "TinytrafficTimeseriesResult")
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record TimeseriesResult(
-        @Schema(requiredMode = REQUIRED) List<Point> points, QueryMeta query) {}
+        @RequiredField @Schema(requiredMode = REQUIRED) List<Point> points, QueryMeta query) {}

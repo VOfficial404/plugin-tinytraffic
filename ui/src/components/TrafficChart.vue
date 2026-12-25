@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import type { TinytrafficPoint } from '@/api'
+import { useChartResize } from '@/composables/useChartResize'
 import { labelIndexes, linePaths, nearestIndex, niceTicks, xAt, yAt, type Plot } from '@/lib/chart'
-import { metrics, type MetricDef } from '@/lib/dims'
+import type { MetricDef } from '@/lib/dims'
 import { formatBucket, formatBucketTick, type Interval } from '@/lib/format'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import TrafficTable from './TrafficTable.vue'
 
 const props = defineProps<{
   points: TinytrafficPoint[]
@@ -17,22 +19,7 @@ const HEIGHT = 260
 const MARGIN = { top: 16, right: 16, bottom: 28, left: 52 }
 const TOOLTIP_WIDTH = 168
 
-const container = ref<HTMLElement>()
-const width = ref(0)
-let observer: ResizeObserver | undefined
-
-onMounted(() => {
-  if (!container.value) {
-    return
-  }
-  width.value = container.value.clientWidth
-  observer = new ResizeObserver((entries) => {
-    width.value = entries[0]?.contentRect.width ?? width.value
-  })
-  observer.observe(container.value)
-})
-
-onBeforeUnmount(() => observer?.disconnect())
+const { container, width } = useChartResize()
 
 const plot = computed<Plot>(() => ({
   left: MARGIN.left,
@@ -42,7 +29,9 @@ const plot = computed<Plot>(() => ({
 }))
 
 const values = computed(() => props.points.map((point) => point[props.metric.key]))
-const ticks = computed(() => niceTicks(Math.max(0, ...values.value)))
+const ticks = computed(() =>
+  niceTicks(Math.max(0, ...values.value.filter(Number.isFinite)), 4, props.metric.minStep),
+)
 const max = computed(() => ticks.value[ticks.value.length - 1] ?? 1)
 const paths = computed(() => linePaths(values.value, max.value, plot.value))
 
@@ -71,23 +60,20 @@ const xTicks = computed(() =>
 
 const active = ref<number | null>(null)
 
-watch(
-  () => props.points,
-  () => (active.value = null),
-)
+watch([() => props.points, () => props.table], () => (active.value = null))
 
 const activePoint = computed(() => {
   const index = active.value
   const point = index === null ? undefined : props.points[index]
-  if (index === null || !point) {
+  if (index === null || !point || !Number.isFinite(point[props.metric.key])) {
     return null
   }
   const x = xAt(index, props.points.length, plot.value)
   return {
     x,
-    y: yAt(values.value[index] ?? 0, max.value, plot.value),
+    y: yAt(point[props.metric.key], max.value, plot.value),
     label: formatBucket(point.date, props.interval),
-    value: props.metric.format(values.value[index] ?? 0),
+    value: props.metric.format(point[props.metric.key]),
     // Keep the tooltip inside the card: flip it to the left of the crosshair near the right edge.
     tooltipLeft:
       x + 12 + TOOLTIP_WIDTH > width.value ? Math.max(0, x - 12 - TOOLTIP_WIDTH) : x + 12,
@@ -96,12 +82,13 @@ const activePoint = computed(() => {
 
 const lastPoint = computed(() => {
   const count = props.points.length
-  if (count === 0) {
+  const value = values.value[count - 1]
+  if (value === undefined || !Number.isFinite(value)) {
     return null
   }
   return {
     x: xAt(count - 1, count, plot.value),
-    y: yAt(values.value[count - 1] ?? 0, max.value, plot.value),
+    y: yAt(value, max.value, plot.value),
   }
 })
 
@@ -144,26 +131,7 @@ function onKeydown(event: KeyboardEvent) {
 
 <template>
   <div class="tt-chart">
-    <div v-if="table" class="tt-chart__table">
-      <table>
-        <thead>
-          <tr>
-            <th scope="col">时间</th>
-            <th v-for="column in metrics" :key="column.key" scope="col" class="tt-chart__number">
-              {{ column.label }}
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="point in points" :key="point.date">
-            <th scope="row">{{ formatBucket(point.date, interval) }}</th>
-            <td v-for="column in metrics" :key="column.key" class="tt-chart__number">
-              {{ column.format(point[column.key]) }}
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <TrafficTable v-if="table" :points="points" :interval="interval" />
 
     <div
       v-else
@@ -373,39 +341,5 @@ function onKeydown(event: KeyboardEvent) {
 
 .tt-chart__live {
   @include visually-hidden;
-}
-
-.tt-chart__table {
-  max-height: 260px;
-  overflow: auto;
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 13px;
-  }
-
-  th,
-  td {
-    padding: 6px 12px;
-    border-bottom: 1px solid var(--tt-hairline);
-    color: var(--tt-text);
-    font-weight: 400;
-    text-align: left;
-    white-space: nowrap;
-  }
-
-  thead th {
-    position: sticky;
-    top: 0;
-    background: var(--tt-surface);
-    color: var(--tt-text-secondary);
-    font-weight: 500;
-  }
-}
-
-.tt-chart__number {
-  font-variant-numeric: tabular-nums;
-  text-align: right !important;
 }
 </style>

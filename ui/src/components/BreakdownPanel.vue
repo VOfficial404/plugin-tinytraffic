@@ -1,71 +1,13 @@
 <script setup lang="ts">
-import { errorMessage, quiet, statsApi, type TinytrafficBreakdownResult } from '@/api'
-import {
-  countLabel,
-  dimLabel,
-  encodeFilter,
-  valueLabel,
-  type Filter,
-  type PanelDef,
-  type StatsRange,
-} from '@/lib/dims'
+import { useBreakdown, type BreakdownProps } from '@/composables/useBreakdown'
+import { countLabel, dimLabel, valueLabel, type Filter } from '@/lib/dims'
 import { formatCompact, formatCount, formatPercent } from '@/lib/format'
 import { VCard } from '@halo-dev/components'
-import { computed, ref, watch } from 'vue'
+import { computed } from 'vue'
 
-const props = defineProps<{
-  panel: PanelDef
-  range: StatsRange
-  filters: Filter[]
-  /** Changes when the reader asks for fresh numbers. */
-  refreshKey: number
-}>()
-
+const props = defineProps<BreakdownProps>()
 const emit = defineEmits<{ filter: [filter: Filter] }>()
-
-const LIMIT = 10
-
-const dim = ref(props.panel.dims[0]!)
-const result = ref<TinytrafficBreakdownResult>()
-const error = ref('')
-const loading = ref(false)
-let request = 0
-
-async function load() {
-  const current = ++request
-  loading.value = true
-  try {
-    const { data } = await statsApi.getTinytrafficBreakdown(
-      {
-        dimension: dim.value,
-        limit: LIMIT,
-        ...props.range,
-        filter: props.filters.map(encodeFilter),
-      },
-      quiet,
-    )
-    if (current !== request) {
-      return
-    }
-    result.value = data
-    error.value = ''
-  } catch (e) {
-    if (current !== request) {
-      return
-    }
-    result.value = undefined
-    error.value = errorMessage(e)
-  } finally {
-    if (current === request) {
-      loading.value = false
-    }
-  }
-}
-
-watch([dim, () => props.range, () => props.filters, () => props.refreshKey], load, {
-  immediate: true,
-  deep: true,
-})
+const { target, dim, result, error, loading, canSelect } = useBreakdown(props)
 
 const rows = computed(() => {
   const total = result.value?.totalVisitors ?? 0
@@ -73,7 +15,7 @@ const rows = computed(() => {
     const share = total > 0 ? Math.min(1, row.visitors / total) : 0
     const label = valueLabel(dim.value, row.value)
     return {
-      value: row.value,
+      filter: { dim: dim.value, value: row.value },
       label,
       visitors: formatCompact(row.visitors),
       share,
@@ -104,7 +46,7 @@ const rows = computed(() => {
       </div>
     </template>
 
-    <div class="tt-panel__content" :class="{ 'tt-panel__content--stale': loading && result }">
+    <div ref="target" class="tt-panel__content" :aria-busy="loading">
       <p v-if="error" class="tt-panel__message" role="alert">{{ error }}</p>
       <p v-else-if="!result" class="tt-panel__message">正在加载…</p>
       <p v-else-if="rows.length === 0" class="tt-panel__message">这段时间还没有数据</p>
@@ -115,7 +57,7 @@ const rows = computed(() => {
           <span>占比</span>
         </div>
         <ul class="tt-panel__rows">
-          <li v-for="row in rows" :key="row.value">
+          <li v-for="row in rows" :key="row.filter.value">
             <button
               type="button"
               class="tt-row"
@@ -123,7 +65,8 @@ const rows = computed(() => {
               :title="row.title"
               :aria-label="`${row.label}，访客 ${row.visitors}，占 ${row.percent}。点击按此筛选`"
               :aria-pressed="row.active"
-              @click="emit('filter', { dim, value: row.value })"
+              :disabled="loading"
+              @click="canSelect(row.filter) && emit('filter', row.filter)"
             >
               <span class="tt-row__bar" :style="{ width: `${row.share * 100}%` }"></span>
               <span class="tt-row__label">{{ row.label }}</span>
@@ -198,10 +141,6 @@ const rows = computed(() => {
   min-height: 396px;
   padding: 8px;
   transition: opacity 0.15s;
-}
-
-.tt-panel__content--stale {
-  opacity: 0.5;
 }
 
 .tt-panel__message {
